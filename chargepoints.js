@@ -1,16 +1,9 @@
-// Cloudflare Pages Function — proxies Open Charge Map so the API key never
-// reaches the browser. File-based routing puts this at /api/chargepoints.
-//
-// Bindings required (Workers & Pages → your project → Settings):
-//   OCM_API_KEY  secret       your Open Charge Map key
-//   OCM_CACHE    KV namespace optional but recommended
-//
-// GET /api/chargepoints?lat=55.95&lng=-3.19&distance=3
+// Proxies Open Charge Map so the API key never reaches the browser.
+// Results are cached in KV, keyed on coordinates rounded to ~100m.
 
 const CACHE_TTL = 3600; // seconds
 
-export async function onRequestGet({ request, env }) {
-  const url = new URL(request.url);
+export async function handleChargepoints(url, env, ctx) {
   const lat = Number(url.searchParams.get('lat'));
   const lng = Number(url.searchParams.get('lng'));
   const distance = Math.min(Number(url.searchParams.get('distance')) || 3, 25);
@@ -25,7 +18,6 @@ export async function onRequestGet({ request, env }) {
     return json({ error: 'OCM_API_KEY not configured' }, 500);
   }
 
-  // round to ~100m so nearby lookups share a cache entry
   const cacheKey = `ocm:${lat.toFixed(3)},${lng.toFixed(3)},${distance}`;
 
   if (env.OCM_CACHE) {
@@ -33,7 +25,7 @@ export async function onRequestGet({ request, env }) {
       const hit = await env.OCM_CACHE.get(cacheKey, { type: 'json' });
       if (hit) return json(hit, 200, 'HIT');
     } catch {
-      // cache miss on error — carry on and fetch fresh
+      // treat a cache error as a miss and fetch fresh
     }
   }
 
@@ -95,15 +87,12 @@ export async function onRequestGet({ request, env }) {
     attribution: 'Open Charge Map'
   };
 
+  // write to cache without making the visitor wait for it
   if (env.OCM_CACHE) {
-    // don't block the response on the cache write
-    try {
-      await env.OCM_CACHE.put(cacheKey, JSON.stringify(data), {
-        expirationTtl: CACHE_TTL
-      });
-    } catch {
-      // caching is best effort
-    }
+    const write = env.OCM_CACHE.put(cacheKey, JSON.stringify(data), {
+      expirationTtl: CACHE_TTL
+    }).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(write);
   }
 
   return json(data, 200, 'MISS');
